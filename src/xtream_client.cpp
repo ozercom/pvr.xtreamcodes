@@ -806,7 +806,7 @@ Settings LoadSettings()
   s.server = kodi::addon::GetSettingString("server");
   const bool haveServer = !s.server.empty();
   int kodiPort = 0;
-  const bool havePort = kodi::addon::GetSettingInt("port", kodiPort);
+  const bool havePort = kodi::addon::CheckSettingInt("port", kodiPort);
   if (havePort && kodiPort > 0 && kodiPort <= 65535)
     s.port = kodiPort;
   else
@@ -816,8 +816,8 @@ Settings LoadSettings()
   const bool haveUsername = !s.username.empty();
   s.password = kodi::addon::GetSettingString("password");
   const bool havePassword = !s.password.empty();
-  const bool haveTimeout = kodi::addon::GetSettingInt("timeout_seconds", s.timeoutSeconds);
-  const bool haveSpoofing = kodi::addon::GetSettingBoolean("enable_user_agent_spoofing", s.enableUserAgentSpoofing);
+  const bool haveTimeout = kodi::addon::CheckSettingInt("timeout_seconds", s.timeoutSeconds);
+  const bool haveSpoofing = kodi::addon::CheckSettingBoolean("enable_user_agent_spoofing", s.enableUserAgentSpoofing);
   s.customUserAgent = kodi::addon::GetSettingString("custom_user_agent");
   const bool haveCustomUserAgent = !s.customUserAgent.empty();
 

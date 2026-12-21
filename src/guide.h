@@ -212,7 +212,11 @@ struct Parser
   {
     bytes+=n;
     if (bytes>256u*1024*1024 || XML_Parse(xml,buf,n,XML_FALSE)!=XML_STATUS_OK) return false;
+#if XML_MAJOR_VERSION > 2 || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 11)
+    auto pos=XML_GetCurrentByteIndex64(xml);
+#else
     auto pos=XML_GetCurrentByteIndex(xml);
+#endif
     return bytes-(pos<0?0:size_t(pos))<1024*1024;
   }
 };

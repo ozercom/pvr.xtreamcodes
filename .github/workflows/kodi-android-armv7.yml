@@ -37,6 +37,13 @@ jobs:
           test "$(git -C "$HOME/kodi" rev-parse HEAD)" = a3a448d26b8d560a65655dab2cd122994dc4e146
           test -f "$HOME/kodi/xbmc/addons/kodi-dev-kit/include/kodi/addon-instance/PVR.h"
 
+      - name: Exercise Kodi 21.3 callbacks with blocked XMLTV and a warm restart
+        timeout-minutes: 3
+        run: |
+          g++ -std=c++17 -O1 -pthread -I"$HOME/kodi/xbmc/addons/kodi-dev-kit/include" tests/omega.cpp src/xtream_client.cpp -lexpat -lz -o /tmp/test-omega
+          cd "$(mktemp -d)"
+          timeout 75s /tmp/test-omega
+
       - name: Set up Android NDK
         uses: nttld/setup-ndk@v1
         with:

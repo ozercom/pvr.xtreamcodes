@@ -415,8 +415,8 @@ public:
   {
     // Called by CreateInstance only after Kodi's persisted settings have been read.
     // Cache loading is local and synchronous, so the first PVR channel query sees it.
-    kodi::addon::GetSettingBoolean("epg_enabled", m_epgEnabled);
-    kodi::addon::GetSettingBoolean("epg_tr_only", m_onlyTR);
+    m_epgEnabled = kodi::addon::GetSettingBoolean("epg_enabled", false);
+    m_onlyTR = kodi::addon::GetSettingBoolean("epg_tr_only", true);
     EnsureLoaded();
     m_guideWorker = std::thread([this]{ GuideLoop(); });
   }
@@ -1440,28 +1440,28 @@ private:
     }
 
     std::string streamFormat;
-    kodi::addon::GetSettingString("stream_format", streamFormat);
+    kodi::addon::CheckSettingString("stream_format", streamFormat);
     if (streamFormat.empty())
       streamFormat = "ts";
 
     std::string channelNumbering;
-    kodi::addon::GetSettingString("channel_numbering", channelNumbering);
+    kodi::addon::CheckSettingString("channel_numbering", channelNumbering);
     if (channelNumbering.empty())
       channelNumbering = "sequential";
 
     std::string filterRaw;
-    kodi::addon::GetSettingString("channel_filter_patterns", filterRaw);
+    kodi::addon::CheckSettingString("channel_filter_patterns", filterRaw);
 
     bool filterChannelSeparators = false;
-    kodi::addon::GetSettingBoolean("filter_channel_separators", filterChannelSeparators);
+    kodi::addon::CheckSettingBoolean("filter_channel_separators", filterChannelSeparators);
 
     std::string categoryFilterMode;
-    kodi::addon::GetSettingString("category_filter_mode", categoryFilterMode);
+    kodi::addon::CheckSettingString("category_filter_mode", categoryFilterMode);
     if (categoryFilterMode.empty())
       categoryFilterMode = "all";
 
     std::string categoryFilterRaw;
-    kodi::addon::GetSettingString("category_filter_patterns", categoryFilterRaw);
+    kodi::addon::CheckSettingString("category_filter_patterns", categoryFilterRaw);
 
     // Kodi can fail to initialize addon settings for binary addons early during startup.
     // In that case, GetSettingString() can return defaults/empties even though settings are
