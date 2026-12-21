@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.15)
+cmake_minimum_required(VERSION 3.18)
 
 # For Windows, set CRT before project() to ensure consistency
 if(WIN32 AND MSVC)
@@ -7,7 +7,7 @@ endif()
 
 set(ADDON_ID "pvr.xtreamcodes")
 set(ADDON_NAME "Xtream Codes PVR Client")
-set(ADDON_VERSION "1.1.9")
+set(ADDON_VERSION "1.2.0")
 
 # Try to use Kodi's official addon build system when available.
 find_package(Kodi QUIET)
@@ -30,13 +30,30 @@ if(Kodi_FOUND)
     ${ADDON_ID}/resources/language/resource.language.en_gb/strings.po
   )
 
-  set(DEPLIBS)
+  find_package(EXPAT REQUIRED)
+  find_package(ZLIB REQUIRED)
+  set(DEPLIBS EXPAT::EXPAT ZLIB::ZLIB)
   build_addon(${ADDON_ID} XTC DEPLIBS)
 
   include(CPack)
 else()
   # Standalone build using only the dev kit headers.
-  project(pvr_xtreamcodes LANGUAGES CXX)
+  project(pvr_xtreamcodes LANGUAGES C CXX)
+  if(ANDROID)
+    include(FetchContent)
+    foreach(option BUILD_TOOLS BUILD_EXAMPLES BUILD_TESTS SHARED_LIBS BUILD_DOCS ENABLE_INSTALL BUILD_PKGCONFIG)
+      set(EXPAT_${option} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    FetchContent_Declare(expat_src
+      URL https://github.com/libexpat/libexpat/archive/bbdb35e85b68284cb20ad8876c56e9b80175babb.tar.gz
+      SOURCE_SUBDIR expat)
+    FetchContent_MakeAvailable(expat_src)
+    install(FILES "${expat_src_SOURCE_DIR}/expat/COPYING" DESTINATION "${ADDON_ID}" RENAME EXPAT-LICENSE.txt)
+  else()
+    find_package(EXPAT REQUIRED)
+    find_package(ZLIB REQUIRED)
+  endif()
 
   set(CMAKE_CXX_STANDARD 17)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -80,6 +97,12 @@ else()
       src/addon.cpp
       src/xtream_client.cpp
     )
+  endif()
+
+  if(ANDROID)
+    target_link_libraries(${ADDON_ID} PRIVATE expat::expat z)
+  else()
+    target_link_libraries(${ADDON_ID} PRIVATE EXPAT::EXPAT ZLIB::ZLIB)
   endif()
 
   target_include_directories(${ADDON_ID} PRIVATE

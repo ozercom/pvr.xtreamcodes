@@ -1,5 +1,6 @@
 #pragma once
 
+#include "guide.h"
 #include <string>
 #include <vector>
 
@@ -36,6 +37,7 @@ struct LiveStream
   int number = 0;
   std::string name;
   std::string icon;
+  std::string epgId;
 };
 
 struct FetchResult
@@ -45,6 +47,10 @@ struct FetchResult
 };
 
 Settings LoadSettings();
+bool FetchGuideIds(const Settings&, const guide::Cancel&, guide::Ids&);
+bool FetchGuide(const Settings&, const std::vector<guide::Station>&, const guide::Cancel&,
+                guide::Schedule&, std::string&);
+std::string CheckGuideApi(const Settings&, unsigned, const guide::Cancel&);
 TestResult TestConnection(const Settings& settings);
 
 FetchResult FetchLiveCategories(const Settings& settings, std::vector<LiveCategory>& out);

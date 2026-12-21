@@ -108,3 +108,20 @@ msgstr "Enable user agent spoofing"
 msgctxt "#30402"
 msgid "Custom user agent"
 msgstr "Custom user agent"
+
+
+msgctxt "#30500"
+msgid "Programme guide (EPG)"
+msgstr "Programme guide (EPG)"
+
+msgctxt "#30501"
+msgid "Enable background EPG"
+msgstr "Enable background EPG"
+
+msgctxt "#30502"
+msgid "Turkish channels only"
+msgstr "Turkish channels only"
+
+msgctxt "#30503"
+msgid "Test EPG for this channel (enable EPG first)"
+msgstr "Test EPG for this channel (enable EPG first)"

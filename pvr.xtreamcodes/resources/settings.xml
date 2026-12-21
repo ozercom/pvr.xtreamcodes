@@ -57,6 +57,21 @@
       </group>
     </category>
 
+    <category id="epg" label="30500" help="">
+      <group id="1">
+        <setting id="epg_enabled" type="boolean" label="30501" help="">
+          <level>0</level>
+          <default>false</default>
+          <control type="toggle" />
+        </setting>
+        <setting id="epg_tr_only" type="boolean" label="30502" help="">
+          <level>0</level>
+          <default>true</default>
+          <control type="toggle" />
+        </setting>
+      </group>
+    </category>
+
     <category id="stream" label="30100" help="">
       <group id="1">
         <setting id="stream_format" type="string" label="30101" help="">

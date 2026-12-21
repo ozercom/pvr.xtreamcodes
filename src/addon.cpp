@@ -230,6 +230,7 @@ bool WriteStringToFileAtomic(const std::string& path, const std::string& data)
       if (!f)
         return false;
       f.write(data.data(), static_cast<std::streamsize>(data.size()));
+      f.close();
       if (!f.good())
         return false;
     }
@@ -393,21 +394,40 @@ public:
     kodi::Log(ADDON_LOG_INFO, "pvr.xtreamcodes: instance created");
     AddMenuHook(kodi::addon::PVRMenuhook(1, 30020, PVR_MENUHOOK_SETTING));
     AddMenuHook(kodi::addon::PVRMenuhook(2, 30021, PVR_MENUHOOK_CHANNEL));
+    AddMenuHook(kodi::addon::PVRMenuhook(3, 30503, PVR_MENUHOOK_CHANNEL));
   }
 
   ~CXtreamCodesPVRClient() override
   {
-    m_stopRequested = true;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      m_stopRequested = true;
+    }
+    m_guideCv.notify_all();
     m_cv.notify_all();
     if (m_worker.joinable())
       m_worker.join();
+    if (m_guideWorker.joinable())
+      m_guideWorker.join();
   }
 
   void Initialize()
   {
     // Called by CreateInstance only after Kodi's persisted settings have been read.
     // Cache loading is local and synchronous, so the first PVR channel query sees it.
+    kodi::addon::GetSettingBoolean("epg_enabled", m_epgEnabled);
+    kodi::addon::GetSettingBoolean("epg_tr_only", m_onlyTR);
     EnsureLoaded();
+    m_guideWorker = std::thread([this]{ GuideLoop(); });
+  }
+
+  void SetGuideOption(bool enabledOption, bool value)
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    auto& option = enabledOption ? m_epgEnabled : m_onlyTR;
+    if (option == value) return;
+    option = value;
+    InvalidateGuideLocked();
   }
 
   void SetSettingsOverride(const xtream::Settings& settings)
@@ -433,30 +453,35 @@ public:
     // member count manageable, preventing UI blocking on GetChannelGroupMembers().
     capabilities.SetSupportsChannelGroups(true);
 
-    // EPG is intentionally not implemented yet. Xtream Codes backend does not support EPG data.
-    // This must be set to false to prevent Kodi's EPG scraper from attempting to fetch EPG
-    // for all channels, which would cause "backend does not support EPGs" errors in the log.
-    // When this is false, Kodi will not attempt EPG updates for this addon's channels.
-    capabilities.SetSupportsEPG(false);
-    kodi::Log(ADDON_LOG_INFO, "pvr.xtreamcodes: EPG support explicitly disabled");
+    // Omega logs an error per channel when SupportsEPG is false. Advertise the
+    // async contract even when idle. The user switch gates all guide traffic.
+    capabilities.SetSupportsEPG(true);
+    capabilities.SetSupportsAsyncEPGTransfer(true);
 
     // We provide stream URLs and let Kodi handle playback.
     capabilities.SetHandlesInputStream(false);
     return PVR_ERROR_NO_ERROR;
   }
 
-  // Hard guard: even if Kodi asks for guide data despite the disabled capability,
-  // this client never fetches or returns EPG data from Xtream Codes.
+  // Forced queries only. No disk, HTTP, channel reload or wait for the guide worker.
   PVR_ERROR GetEPGForChannel(int channelUid,
                              time_t start,
                              time_t end,
                              kodi::addon::PVREPGTagsResultSet& results) override
   {
-    (void)channelUid;
-    (void)start;
-    (void)end;
-    (void)results;
-    return PVR_ERROR_NOT_IMPLEMENTED;
+    auto schedule = std::atomic_load(&m_schedule);
+    if (!schedule) return PVR_ERROR_NO_ERROR;
+    auto it = schedule->find(static_cast<unsigned>(channelUid));
+    if (it != schedule->end())
+      for (auto& item : it->second)
+      {
+        auto& e = item.second;
+        if ((start > 0 && e.end <= start) || (end > 0 && e.start >= end)) continue;
+        kodi::addon::PVREPGTag tag;
+        FillTag(tag, it->first, e);
+        results.Add(tag);
+      }
+    return PVR_ERROR_NO_ERROR;
   }
 
   void TriggerKodiRefreshThrottled()
@@ -497,7 +522,14 @@ public:
   PVR_ERROR CallChannelMenuHook(const kodi::addon::PVRMenuhook& menuhook,
                                 const kodi::addon::PVRChannel& item) override
   {
-    (void)item;
+    if (menuhook.GetHookId() == 3)
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (!m_epgEnabled) return PVR_ERROR_REJECTED;
+      m_probe = item.GetUniqueId();
+      m_guideCv.notify_all();
+      return PVR_ERROR_NO_ERROR;
+    }
     if (menuhook.GetHookId() != 2)
       return PVR_ERROR_NOT_IMPLEMENTED;
     RequestReloadNow();
@@ -554,6 +586,15 @@ public:
 
     for (const auto& ch : *channels)
       results.Add(ch);
+    if (!channels->empty())
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (channels == m_channels && !m_enumerated)
+      {
+        m_enumerated = true;
+        m_guideCv.notify_all();
+      }
+    }
 
     const auto t1 = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
@@ -952,6 +993,7 @@ private:
         std::string streamFormat;
         std::string channelNumbering;
         std::string filterRaw;
+        std::string cacheSignature;
         std::string categoryFilterMode;
         std::string categoryFilterRaw;
         bool filterChannelSeparators = false;
@@ -968,6 +1010,7 @@ private:
 
           gen = m_generation.load();
           settings = m_xtreamSettings;
+          cacheSignature = m_settingsSignature;
           streamFormat = m_streamFormat;
           channelNumbering = m_channelNumbering;
           filterRaw = m_filterPatternsRaw;
@@ -1218,6 +1261,7 @@ private:
         std::vector<std::string> groupNamesOrdered;
         std::vector<CacheChannel> cacheChannels;
         cacheChannels.reserve(streams.size());
+        auto guideIds = std::make_shared<guide::Ids>();
 
         int sequentialChannelNumber = 1;
         const std::string channelNumberingLower = ToLower(channelNumbering);
@@ -1280,6 +1324,7 @@ private:
           cc.channelNumber = static_cast<unsigned int>(channelNumber);
           cc.name = chName;
           cc.icon = s.icon;
+          if (!s.epgId.empty()) guideIds->emplace(cc.uid, s.epgId);
           cacheChannels.push_back(std::move(cc));
 
           auto catIt = categoryIdToName.find(s.categoryId);
@@ -1315,6 +1360,9 @@ private:
           if (m_stopRequested || gen != m_generation.load())
             continue;
 
+          m_liveIds = std::move(guideIds);
+          m_enumerated = false;
+          InvalidateGuideLocked();
           m_channels = std::make_shared<ChannelList>(std::move(channels));
           m_uidToStreamId = std::make_shared<UidToStreamMap>(std::move(uidToStreamId));
           m_groupMembers = std::make_shared<GroupMembersMap>(std::move(groupMembers));
@@ -1336,7 +1384,7 @@ private:
         kodi::QueueNotification(QUEUE_INFO, ADDON_NAME, msg.c_str());
 
         // Best-effort cache write so startup can seed channels immediately.
-        SaveCache(m_settingsSignature, categories, cacheChannels);
+        SaveCache(cacheSignature, categories, cacheChannels);
 
         // Always refresh groups after reload so Kodi drops stale groups/members.
         TriggerChannelUpdate();
@@ -1503,6 +1551,9 @@ private:
       if (m_loading && sig == m_settingsSignature)
         return;
 
+      m_enumerated = false;
+      m_liveIds.reset();
+      InvalidateGuideLocked();
       m_settingsSignature = sig;
       m_loading = true;
       m_dataLoaded = false;
@@ -1565,6 +1616,227 @@ private:
 
   std::string m_cacheSignatureAttempted;
 
+  // The guide worker owns networking, XML parsing, disk I/O and paced PVR callbacks.
+  // Only immutable snapshots cross threads. Never call Kodi while holding m_mutex.
+  std::thread m_guideWorker;
+  std::condition_variable m_guideCv;
+  std::atomic<uint64_t> m_guideRev{1};
+  bool m_epgEnabled = false, m_onlyTR = true, m_enumerated = false;
+  unsigned m_probe = 0;
+  std::shared_ptr<const guide::Ids> m_liveIds;
+  std::shared_ptr<const guide::Schedule> m_schedule;
+
+  void InvalidateGuideLocked()
+  {
+    ++m_guideRev;
+    m_probe = 0;
+    std::atomic_store(&m_schedule, std::shared_ptr<const guide::Schedule>{});
+    m_guideCv.notify_all();
+  }
+
+  static void FillTag(kodi::addon::PVREPGTag& tag, unsigned uid, const guide::Event& e)
+  {
+    // Start time uniquely identifies a slot within this channel and fits ARMv7 time_t.
+    tag.SetUniqueBroadcastId(static_cast<unsigned>(e.start));
+    tag.SetUniqueChannelId(uid);
+    tag.SetTitle(e.title);
+    tag.SetPlot(e.plot);
+    tag.SetStartTime(static_cast<time_t>(e.start));
+    tag.SetEndTime(static_cast<time_t>(e.end));
+  }
+
+  bool PauseGuide(uint64_t rev, std::chrono::milliseconds duration, bool allowProbe=false)
+  {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    m_guideCv.wait_for(lock,duration,[&]{
+      return m_stopRequested || rev!=m_guideRev || (allowProbe && m_probe);
+    });
+    return !m_stopRequested && rev==m_guideRev;
+  }
+
+  void Deliver(uint64_t rev, const std::shared_ptr<const guide::Cache>& cache)
+  {
+    auto old=std::atomic_load(&m_schedule);
+    std::shared_ptr<const guide::Schedule> snapshot(cache,&cache->schedule);
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (m_stopRequested || rev!=m_guideRev) return;
+      std::atomic_store(&m_schedule,snapshot);
+    }
+    unsigned sent=0;
+    // Current and next for every station first, then the rest. Throttle Kodi's queue.
+    for (int pass=0; pass<2; ++pass)
+    {
+      for (const auto& s:*snapshot)
+      {
+        const guide::Entries* before=nullptr;
+        if (old)
+        {
+          auto prior=old->find(s.first);
+          if (prior!=old->end()) before=&prior->second;
+        }
+        int index=0;
+        for (const auto& item:s.second)
+        {
+          if (m_stopRequested || rev!=m_guideRev) return;
+          const auto& e=item.second;
+          if (e.end<=std::time(nullptr) || (index++<2)!=(pass==0)) continue;
+          if (before)
+          {
+            auto it=before->find(item.first);
+            if (it!=before->end() && it->second==e) continue;
+          }
+          kodi::addon::PVREPGTag tag;
+          FillTag(tag,s.first,e);
+          EpgEventStateChange(tag,EPG_EVENT_UPDATED);
+          if (++sent%48==0 && !PauseGuide(rev,std::chrono::milliseconds(150))) return;
+        }
+      }
+    }
+    kodi::Log(ADDON_LOG_INFO,"pvr.xtreamcodes: EPG queued %u events",sent);
+  }
+
+  void GuideSession()
+  {
+    using namespace std::chrono;
+    uint64_t rev;
+    xtream::Settings settings;
+    std::shared_ptr<const ChannelList> channels;
+    std::shared_ptr<const GroupMembersMap> groups;
+    std::shared_ptr<const guide::Ids> live;
+    bool tr;
+    std::string signature;
+    {
+      std::unique_lock<std::mutex> lock(m_mutex);
+      m_guideCv.wait(lock,[&]{return m_stopRequested ||
+          (m_epgEnabled && m_enumerated && m_channels && !m_channels->empty());});
+      if (m_stopRequested) return;
+      rev=m_guideRev.load();
+      channels=m_channels;
+      groups=m_groupMembers;
+      live=m_liveIds;
+      settings=m_xtreamSettings;
+      signature=m_settingsSignature;
+      tr=m_onlyTR;
+    }
+    auto cancel=[&]{return m_stopRequested.load() || m_guideRev.load()!=rev;};
+    if (!PauseGuide(rev,seconds(12))) return;
+    std::unordered_set<unsigned> local;
+    if (tr && groups)
+      for (auto& g:*groups)
+        if (guide::Turkish(g.first,"",""))
+          for (auto& member:g.second) local.insert(member.channelUid);
+    std::string fingerprint;
+    for (auto& ch:*channels)
+    {
+      AppendU32(fingerprint,ch.GetUniqueId());
+      AppendU64(fingerprint,DeterministicHash64(ch.GetChannelName()));
+      fingerprint+=local.count(ch.GetUniqueId())?'1':'0';
+    }
+    const std::string key=HashHex(signature+HashHex(fingerprint)+(tr?"TR":"ALL"));
+    const auto path=TranslateSpecial("special://profile/addon_data/pvr.xtreamcodes/guide.cache");
+    auto cache=std::make_shared<guide::Cache>();
+    {
+      std::ifstream f(path,std::ios::binary|std::ios::ate);
+      auto length=f?std::streamoff(f.tellg()):0;
+      if (length>0 && length<=std::streamoff(guide::MaxCache))
+      {
+        std::string b(size_t(length),'\0');
+        f.seekg(0);
+        if (f.read(&b[0],length) && cache->Decode(b,key,std::time(nullptr)) && !cache->schedule.empty())
+        {
+          kodi::Log(ADDON_LOG_INFO,"pvr.xtreamcodes: EPG disk cache matched %zu channels",cache->schedule.size());
+          Deliver(rev,cache);
+        }
+      }
+    }
+    if (cancel()) return;
+    guide::Ids ids=live?*live:cache->ids;
+    bool needIds=!live && ids.empty();
+    int64_t due=cache->Fresh(std::time(nullptr)) ? cache->fetched+guide::Refresh : 0;
+    if (live && cache->ids!=*live) due=0;
+    while (!cancel())
+    {
+      unsigned probe=0;
+      {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (cancel()) return;
+        std::swap(probe,m_probe);
+      }
+      if (probe)
+      {
+        auto result=xtream::CheckGuideApi(settings,probe,cancel);
+        if (!cancel())
+        {
+          result+=" / XMLTV: "+std::to_string(cache->schedule.count(probe)?cache->schedule.at(probe).size():0);
+          kodi::QueueNotification(QUEUE_INFO,ADDON_NAME,result.c_str());
+          kodi::Log(ADDON_LOG_INFO,"pvr.xtreamcodes: EPG probe uid=%u %s",probe,result.c_str());
+        }
+      }
+      const int64_t now=std::time(nullptr);
+      if (now<due)
+      {
+        if (!PauseGuide(rev,seconds(std::min<int64_t>(due-now,600)),true)) return;
+        continue;
+      }
+      if (needIds)
+      {
+        bool ok=xtream::FetchGuideIds(settings,cancel,ids);
+        needIds=!ok;
+        if (cancel()) return;
+        kodi::Log(ADDON_LOG_INFO,"pvr.xtreamcodes: bulk EPG ID migration ok=%d ids=%zu",int(ok),ids.size());
+      }
+      auto next=std::make_shared<guide::Cache>();
+      std::vector<guide::Station> targets;
+      for (auto& ch:*channels)
+      {
+        unsigned uid=ch.GetUniqueId();
+        auto it=ids.find(uid);
+        std::string id=it==ids.end()?"":it->second;
+        if (!id.empty()) next->ids.emplace(uid,id);
+        auto name=ch.GetChannelName();
+        if (!tr || local.count(uid) || guide::Turkish("",name,id))
+          targets.push_back({uid,name,id});
+      }
+      if (cancel()) return;
+      std::string status="no eligible channels";
+      bool ok=!targets.empty() && xtream::FetchGuide(settings,targets,cancel,next->schedule,status);
+      if (cancel()) return;
+      kodi::Log(ok?ADDON_LOG_INFO:ADDON_LOG_WARNING,"pvr.xtreamcodes: EPG XMLTV targets=%zu %s",
+                targets.size(),status.c_str());
+      if (!ok)
+      {
+        due=std::time(nullptr)+1800;
+        continue; // Preserve the last complete guide on all failures.
+      }
+      next->fetched=std::time(nullptr);
+      due=next->fetched+guide::Refresh;
+      {
+        auto bytes=next->Encode(key);
+        if (cancel()) return;
+        if (bytes.empty() || path.empty() || !WriteStringToFileAtomic(path,bytes))
+          kodi::Log(ADDON_LOG_WARNING,"pvr.xtreamcodes: EPG disk cache write failed");
+      }
+      Deliver(rev,next);
+      cache=std::move(next);
+    }
+  }
+
+  void GuideLoop()
+  {
+    while (!m_stopRequested)
+    {
+      auto rev=m_guideRev.load();
+      try { GuideSession(); }
+      catch (...)
+      {
+        kodi::Log(ADDON_LOG_ERROR,"pvr.xtreamcodes: guide worker failed, retry delayed");
+        PauseGuide(rev,std::chrono::minutes(30));
+      }
+    }
+  }
+
+
   size_t m_lastEnsureLogHash = 0;
 };
 
@@ -1576,6 +1848,11 @@ public:
   ADDON_STATUS SetSetting(const std::string& settingName,
                           const kodi::addon::CSettingValue& settingValue) override
   {
+    if (settingName == "epg_enabled" || settingName == "epg_tr_only")
+    {
+      if (m_pvrClient) m_pvrClient->SetGuideOption(settingName == "epg_enabled", settingValue.GetBoolean());
+      return ADDON_STATUS_OK;
+    }
     const bool isConnectionSetting = (settingName == "server") || (settingName == "port") ||
                                      (settingName == "username") || (settingName == "password") ||
                                      (settingName == "timeout_seconds");

@@ -1,0 +1,19 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+
+msgctxt "#30500"
+msgid "Programme guide (EPG)"
+msgstr "Yayın rehberi (EPG)"
+
+msgctxt "#30501"
+msgid "Enable background EPG"
+msgstr "Arka planda EPG güncelle"
+
+msgctxt "#30502"
+msgid "Turkish channels only"
+msgstr "Yalnızca Türk kanalları"
+
+msgctxt "#30503"
+msgid "Test EPG for this channel (enable EPG first)"
+msgstr "Bu kanalın EPG kaynağını test et (önce EPG’yi aç)"

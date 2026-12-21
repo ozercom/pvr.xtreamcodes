@@ -678,6 +678,128 @@ xtream::TestResult MakeSimpleGetAndSniffJson(const std::string& url,
 
 namespace xtream
 {
+
+namespace
+{
+std::string EpgId(std::string_view obj)
+{
+  std::string id;
+  if (!ExtractStringField(obj, "epg_channel_id", id) || Trim(id).empty())
+  {
+    int number = 0;
+    if (ExtractIntField(obj, "epg_channel_id", number) && number > 0) id = std::to_string(number);
+    else if (!ExtractStringField(obj, "tvg-id", id)) ExtractStringField(obj, "tvg_id", id);
+  }
+  id = guide::Clean(id);
+  return id == "0" || ToLower(id) == "null" ? "" : id;
+}
+
+bool OpenGuide(kodi::vfs::CFile& file, const Settings& settings, const std::string& url)
+{
+  if (url.empty() || !file.CURLCreate(url)) return false;
+  auto agent = EffectiveUserAgent(settings);
+  if (!agent.empty()) file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "user-agent", agent);
+  file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "connection-timeout",
+                     std::to_string(std::clamp(settings.timeoutSeconds, 1, 10)));
+  file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "seekable", "0");
+  file.CURLAddOption(ADDON_CURL_OPTION_PROTOCOL, "failonerror", "true");
+  return file.CURLOpen(0);
+}
+} // namespace
+
+bool FetchGuideIds(const Settings& settings, const guide::Cancel& cancel, guide::Ids& ids)
+{
+  kodi::vfs::CFile file;
+  if (cancel() || !OpenGuide(file, settings, BuildPlayerApiUrlWithAction(settings, "get_live_streams")))
+    return false;
+  // A legacy XTC2 snapshot has no EPG IDs. Stream one bulk response, no category loop.
+  char buf[16384];
+  bool quoted = false, escaped = false, array = false, complete = false;
+  int depth = 0;
+  std::string object;
+  size_t bytes = 0;
+  guide::Ids parsed;
+  while (!cancel())
+  {
+    int n = file.Read(buf, sizeof(buf));
+    if (n < 0) return false;
+    if (!n) break;
+    bytes += n;
+    if (bytes > 96u*1024*1024) return false;
+    for (int i=0; i<n; ++i)
+    {
+      char c = buf[i];
+      if (depth == 0)
+      {
+        if (std::isspace(static_cast<unsigned char>(c))) continue;
+        if (complete) return false;
+        if (!array) { if (c != '[') return false; array = true; continue; }
+        if (c == ']') { complete = true; continue; }
+        if (c == ',') continue;
+        if (c != '{') return false;
+        object.clear();
+      }
+      if (object.size() >= 512*1024) return false;
+      object += c;
+      if (quoted)
+      {
+        if (escaped) escaped = false;
+        else if (c == '\\') escaped = true;
+        else if (c == '"') quoted = false;
+      }
+      else if (c == '"') quoted = true;
+      else if (c == '{') ++depth;
+      else if (c == '}' && --depth == 0)
+      {
+        int uid = 0;
+        auto id = EpgId(object);
+        if (!id.empty() && ExtractIntField(object, "stream_id", uid) && uid > 0 && parsed.size() < 100000)
+          parsed.emplace(uid, std::move(id));
+      }
+    }
+  }
+  if (!complete || cancel()) return false;
+  ids.swap(parsed);
+  return true;
+}
+
+bool FetchGuide(const Settings& settings, const std::vector<guide::Station>& targets,
+                const guide::Cancel& cancel, guide::Schedule& schedule, std::string& status)
+{
+  std::string url = BuildBaseUrl(settings) + "/xmltv.php?username=" + UrlEncode(settings.username) +
+                    "&password=" + UrlEncode(settings.password);
+  kodi::vfs::CFile file;
+  status = "XMLTV connection failed";
+  if (cancel() || !OpenGuide(file, settings, url)) return false;
+  return guide::Parse([&](char* b, int n) { return int(file.Read(b,n)); }, cancel, targets,
+                      std::time(nullptr), schedule, status);
+}
+
+// Only invoked by a user action on a single channel. No per-channel polling.
+std::string CheckGuideApi(const Settings& settings, unsigned uid, const guide::Cancel& cancel)
+{
+  auto probe = [&](const char* action) -> std::string {
+    auto url = BuildPlayerApiUrlWithAction(settings, action) + "&stream_id=" + std::to_string(uid);
+    if (std::string(action) == "get_short_epg") url += "&limit=2";
+    kodi::vfs::CFile f;
+    if (cancel() || !OpenGuide(f, settings, url)) return "HTTP error";
+    std::string body;
+    char buf[4096];
+    while (!cancel() && body.size() < 512*1024)
+    {
+      int n = f.Read(buf, sizeof(buf));
+      if (n < 0) return "read error";
+      if (!n) break;
+      body.append(buf, n);
+      if (body.find("\"epg_listings\"") != body.npos && body.find("\"title\"") != body.npos)
+        return "OK";
+    }
+    return body.find("\"epg_listings\"") == body.npos ? "invalid" : "empty";
+  };
+  auto shortResult = probe("get_short_epg");
+  return "get_short_epg: " + shortResult + " / get_simple_data_table: " + probe("get_simple_data_table");
+}
+
 Settings LoadSettings()
 {
   Settings s;
@@ -813,6 +935,7 @@ FetchResult FetchLiveStreams(const Settings& settings, int categoryId, std::vect
         ExtractIntField(obj, "num", s.number);
         ExtractStringField(obj, "name", s.name);
         ExtractStringField(obj, "stream_icon", s.icon);
+        s.epgId = EpgId(obj);
         out.push_back(std::move(s));
       }))
     return {false, "Streams response was not a JSON array"};
