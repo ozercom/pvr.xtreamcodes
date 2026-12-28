@@ -397,7 +397,7 @@ public:
     AddMenuHook(kodi::addon::PVRMenuhook(2, 30021, PVR_MENUHOOK_CHANNEL));
     AddMenuHook(kodi::addon::PVRMenuhook(3, 30503, PVR_MENUHOOK_CHANNEL));
     AddMenuHook(kodi::addon::PVRMenuhook(4, 30504, PVR_MENUHOOK_SETTING));
-    AddMenuHook(kodi::addon::PVRMenuhook(4, 30504, PVR_MENUHOOK_CHANNEL));
+    AddMenuHook(kodi::addon::PVRMenuhook(5, 30504, PVR_MENUHOOK_CHANNEL));
   }
 
   ~CXtreamCodesPVRClient() override
@@ -538,7 +538,7 @@ public:
   PVR_ERROR CallChannelMenuHook(const kodi::addon::PVRMenuhook& menuhook,
                                 const kodi::addon::PVRChannel& item) override
   {
-    if (menuhook.GetHookId() == 4) return RequestGuideRefresh();
+    if (menuhook.GetHookId() == 5) return RequestGuideRefresh();
     if (menuhook.GetHookId() == 3)
     {
       std::lock_guard<std::mutex> lock(m_mutex);
