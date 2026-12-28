@@ -18,11 +18,11 @@ if len(sys.argv) > 1:
         assert not z.testzip()
         assert all(p.startswith("pvr.xtreamcodes/") and not p.endswith(".apk") for p in z.namelist())
         root = ET.fromstring(z.read("pvr.xtreamcodes/addon.xml"))
-        assert root.attrib["version"] == "1.2.0"
+        assert root.attrib["version"] == "1.2.1"
         assert root.find('requires/import').attrib["version"] == "8.3.0"
         so = root.find('extension').attrib["library_android"]
         data = z.read("pvr.xtreamcodes/"+so)
         assert data[:6] == b"\x7fELF\x01\x01" and data[18:20] == b"\x28\x00"
         assert b"xmltv.php" in data
         assert "pvr.xtreamcodes/EXPAT-LICENSE.txt" in z.namelist()
-        print("PASS: ZIP CRC, addon 1.2.0, PVR 8.3.0, ELF32 ARM")
+        print("PASS: ZIP CRC, addon 1.2.1, PVR 8.3.0, ELF32 ARM")
