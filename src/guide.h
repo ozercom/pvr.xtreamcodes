@@ -320,14 +320,31 @@ inline bool Parse(const Reader& read,const Cancel& cancel,const std::vector<Stat
 
 struct Cache
 {
-  int64_t fetched=0;
+  int64_t fetched=0, nextRefresh=0;
   Schedule schedule;
   Ids ids;
+  // Earliest meaningful coverage among channels currently represented in the guide.
+  // Do not let channels without any EPG force a new download. The XML parser retains
+  // at most 36 hours; refresh according to that retained coverage, not a fixed TTL.
+  int64_t RefreshAt() const
+  {
+    if (nextRefresh>fetched) return nextRefresh;
+    int64_t earliest=0;
+    for (const auto& station:schedule)
+    {
+      if (station.second.empty()) continue;
+      const auto end=station.second.rbegin()->second.end;
+      if (end<=fetched) continue;
+      if (!earliest || end<earliest) earliest=end;
+    }
+    if (!earliest) return fetched+1800;
+    auto span=earliest-fetched;
+    auto lead=std::min<int64_t>(3600,std::max<int64_t>(300,span/4));
+    return fetched+std::max<int64_t>(900,span-lead);
+  }
   bool Fresh(int64_t now) const
   {
-    if (now<fetched || now-fetched>=Refresh) return false;
-    for (auto& s:schedule) if (!s.second.empty() && s.second.rbegin()->second.end>now+900) return true;
-    return false;
+    return fetched>0 && now>=fetched && now<RefreshAt() && !schedule.empty();
   }
   static unsigned Check(const std::string& s,size_t n)
   {
