@@ -1,6 +1,6 @@
 // Exercise the real Omega ABI and both worker and playback paths without a live account.
 #define ADDON_NAME "xtream-test"
-#define ADDON_VERSION "1.2.0"
+#define ADDON_VERSION "1.2.1"
 #include "../src/addon.cpp"
 #include <cassert>
 #include <iostream>
