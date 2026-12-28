@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "xtream_client.h"
+#include "guide_sqlite.h"
 
 namespace
 {
@@ -395,6 +396,8 @@ public:
     AddMenuHook(kodi::addon::PVRMenuhook(1, 30020, PVR_MENUHOOK_SETTING));
     AddMenuHook(kodi::addon::PVRMenuhook(2, 30021, PVR_MENUHOOK_CHANNEL));
     AddMenuHook(kodi::addon::PVRMenuhook(3, 30503, PVR_MENUHOOK_CHANNEL));
+    AddMenuHook(kodi::addon::PVRMenuhook(4, 30504, PVR_MENUHOOK_SETTING));
+    AddMenuHook(kodi::addon::PVRMenuhook(4, 30504, PVR_MENUHOOK_CHANNEL));
   }
 
   ~CXtreamCodesPVRClient() override
@@ -510,8 +513,21 @@ public:
     EnsureLoaded();
   }
 
+  PVR_ERROR RequestGuideRefresh()
+  {
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      if (!m_epgEnabled) return PVR_ERROR_REJECTED;
+      m_forceGuideRefresh=true;
+    }
+    m_guideCv.notify_all();
+    kodi::QueueNotification(QUEUE_INFO, ADDON_NAME, "Manual EPG refresh requested");
+    return PVR_ERROR_NO_ERROR;
+  }
+
   PVR_ERROR CallSettingsMenuHook(const kodi::addon::PVRMenuhook& menuhook) override
   {
+    if (menuhook.GetHookId() == 4) return RequestGuideRefresh();
     if (menuhook.GetHookId() != 1)
       return PVR_ERROR_NOT_IMPLEMENTED;
     RequestReloadNow();
@@ -522,6 +538,7 @@ public:
   PVR_ERROR CallChannelMenuHook(const kodi::addon::PVRMenuhook& menuhook,
                                 const kodi::addon::PVRChannel& item) override
   {
+    if (menuhook.GetHookId() == 4) return RequestGuideRefresh();
     if (menuhook.GetHookId() == 3)
     {
       std::lock_guard<std::mutex> lock(m_mutex);
@@ -1623,6 +1640,7 @@ private:
   std::atomic<uint64_t> m_guideRev{1};
   bool m_epgEnabled = false, m_onlyTR = true, m_enumerated = false;
   unsigned m_probe = 0;
+  bool m_forceGuideRefresh=false;
   std::shared_ptr<const guide::Ids> m_liveIds;
   std::shared_ptr<const guide::Schedule> m_schedule;
 
@@ -1649,12 +1667,12 @@ private:
   {
     std::unique_lock<std::mutex> lock(m_mutex);
     m_guideCv.wait_for(lock,duration,[&]{
-      return m_stopRequested || rev!=m_guideRev || (allowProbe && m_probe);
+      return m_stopRequested || rev!=m_guideRev || (allowProbe && (m_probe || m_forceGuideRefresh));
     });
     return !m_stopRequested && rev==m_guideRev;
   }
 
-  void Deliver(uint64_t rev, const std::shared_ptr<const guide::Cache>& cache)
+  void Deliver(uint64_t rev, const std::shared_ptr<const guide::Cache>& cache, bool reconcile=false)
   {
     auto old=std::atomic_load(&m_schedule);
     std::shared_ptr<const guide::Schedule> snapshot(cache,&cache->schedule);
@@ -1663,6 +1681,13 @@ private:
       if (m_stopRequested || rev!=m_guideRev) return;
       std::atomic_store(&m_schedule,snapshot);
     }
+    // Warm restart: skip only entries that are actually present in Kodi's own DB.
+    // If its EPG DB was cleared or cannot be read, replay safely from our SQLite cache.
+    if (!old || reconcile)
+      old=guide::KodiExisting(TranslateSpecial("special://database/TV46.db"),
+                              TranslateSpecial("special://database/Epg16.db"),
+                              *snapshot,[&]{return m_stopRequested || rev!=m_guideRev;});
+    if (m_stopRequested || rev!=m_guideRev) return;
     unsigned sent=0;
     // Current and next for every station first, then the rest. Throttle Kodi's queue.
     for (int pass=0; pass<2; ++pass)
@@ -1734,10 +1759,13 @@ private:
       fingerprint+=local.count(ch.GetUniqueId())?'1':'0';
     }
     const std::string key=HashHex(signature+HashHex(fingerprint)+(tr?"TR":"ALL"));
-    const auto path=TranslateSpecial("special://profile/addon_data/pvr.xtreamcodes/guide.cache");
+    const auto path=TranslateSpecial("special://profile/addon_data/pvr.xtreamcodes/guide.sqlite");
+    const auto legacy=TranslateSpecial("special://profile/addon_data/pvr.xtreamcodes/guide.cache");
     auto cache=std::make_shared<guide::Cache>();
+    bool loaded=guide::LoadSql(path,key,std::time(nullptr),*cache);
+    if (!loaded)
     {
-      std::ifstream f(path,std::ios::binary|std::ios::ate);
+      std::ifstream f(legacy,std::ios::binary|std::ios::ate);
       auto length=f?std::streamoff(f.tellg()):0;
       if (length>0 && length<=std::streamoff(guide::MaxCache))
       {
@@ -1745,24 +1773,35 @@ private:
         f.seekg(0);
         if (f.read(&b[0],length) && cache->Decode(b,key,std::time(nullptr)) && !cache->schedule.empty())
         {
-          kodi::Log(ADDON_LOG_INFO,"pvr.xtreamcodes: EPG disk cache matched %zu channels",cache->schedule.size());
-          Deliver(rev,cache);
+          loaded=true;
+          cache->nextRefresh=cache->RefreshAt();
+          if (!cancel() && !guide::SaveSql(path,key,*cache))
+            kodi::Log(ADDON_LOG_WARNING,"pvr.xtreamcodes: legacy EPG migration deferred");
         }
       }
     }
     if (cancel()) return;
+    if (loaded && !cache->schedule.empty())
+    {
+      kodi::Log(ADDON_LOG_INFO,"pvr.xtreamcodes: EPG disk cache matched %zu channels (SQLite)",cache->schedule.size());
+      Deliver(rev,cache);
+    }
+    if (cancel()) return;
     guide::Ids ids=live?*live:cache->ids;
     bool needIds=!live && ids.empty();
-    int64_t due=cache->Fresh(std::time(nullptr)) ? cache->fetched+guide::Refresh : 0;
+    int64_t due=cache->Fresh(std::time(nullptr)) ? cache->RefreshAt() : 0;
     if (live && cache->ids!=*live) due=0;
     while (!cancel())
     {
       unsigned probe=0;
+      bool forced=false;
       {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (cancel()) return;
         std::swap(probe,m_probe);
+        std::swap(forced,m_forceGuideRefresh);
       }
+      if (forced) due=0;
       if (probe)
       {
         auto result=xtream::CheckGuideApi(settings,probe,cancel);
@@ -1810,14 +1849,15 @@ private:
         continue; // Preserve the last complete guide on all failures.
       }
       next->fetched=std::time(nullptr);
-      due=next->fetched+guide::Refresh;
-      {
-        auto bytes=next->Encode(key);
-        if (cancel()) return;
-        if (bytes.empty() || path.empty() || !WriteStringToFileAtomic(path,bytes))
-          kodi::Log(ADDON_LOG_WARNING,"pvr.xtreamcodes: EPG disk cache write failed");
-      }
-      Deliver(rev,next);
+      next->nextRefresh=next->RefreshAt();
+      due=next->nextRefresh;
+      if (cancel()) return;
+      if (!guide::SaveSql(path,key,*next))
+        kodi::Log(ADDON_LOG_WARNING,"pvr.xtreamcodes: EPG SQLite cache write failed");
+      else
+        kodi::Log(ADDON_LOG_INFO,"pvr.xtreamcodes: EPG SQLite next refresh in %lld seconds",
+                  static_cast<long long>(due-next->fetched));
+      Deliver(rev,next,forced);
       cache=std::move(next);
     }
   }
