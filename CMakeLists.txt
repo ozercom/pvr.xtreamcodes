@@ -7,7 +7,7 @@ endif()
 
 set(ADDON_ID "pvr.xtreamcodes")
 set(ADDON_NAME "Xtream Codes PVR Client")
-set(ADDON_VERSION "1.2.0")
+set(ADDON_VERSION "1.2.1")
 
 # Try to use Kodi's official addon build system when available.
 find_package(Kodi QUIET)
@@ -32,7 +32,8 @@ if(Kodi_FOUND)
 
   find_package(EXPAT REQUIRED)
   find_package(ZLIB REQUIRED)
-  set(DEPLIBS EXPAT::EXPAT ZLIB::ZLIB)
+  find_package(SQLite3 REQUIRED)
+  set(DEPLIBS EXPAT::EXPAT ZLIB::ZLIB SQLite::SQLite3)
   build_addon(${ADDON_ID} XTC DEPLIBS)
 
   include(CPack)
@@ -49,10 +50,22 @@ else()
       URL https://github.com/libexpat/libexpat/archive/bbdb35e85b68284cb20ad8876c56e9b80175babb.tar.gz
       SOURCE_SUBDIR expat)
     FetchContent_MakeAvailable(expat_src)
+    # SQLite is not a public Android NDK library. Build a private static copy.
+    FetchContent_Declare(sqlite_src
+      URL https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+      URL_HASH SHA3_256=d1ae05ff834bde94ce8d795034d3727ea12fae09711b96703539ba580b824214)
+    FetchContent_MakeAvailable(sqlite_src)
+    add_library(xtream_sqlite STATIC "${sqlite_src_SOURCE_DIR}/sqlite3.c")
+    target_include_directories(xtream_sqlite PUBLIC "${sqlite_src_SOURCE_DIR}")
+    target_compile_definitions(xtream_sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION SQLITE_DEFAULT_MEMSTATUS=0)
+    target_compile_options(xtream_sqlite PRIVATE -fvisibility=hidden)
+    set_target_properties(xtream_sqlite PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(xtream_sqlite PRIVATE m)
     install(FILES "${expat_src_SOURCE_DIR}/expat/COPYING" DESTINATION "${ADDON_ID}" RENAME EXPAT-LICENSE.txt)
   else()
     find_package(EXPAT REQUIRED)
     find_package(ZLIB REQUIRED)
+    find_package(SQLite3 REQUIRED)
   endif()
 
   set(CMAKE_CXX_STANDARD 17)
@@ -100,9 +113,9 @@ else()
   endif()
 
   if(ANDROID)
-    target_link_libraries(${ADDON_ID} PRIVATE expat::expat z)
+    target_link_libraries(${ADDON_ID} PRIVATE expat::expat z xtream_sqlite)
   else()
-    target_link_libraries(${ADDON_ID} PRIVATE EXPAT::EXPAT ZLIB::ZLIB)
+    target_link_libraries(${ADDON_ID} PRIVATE EXPAT::EXPAT ZLIB::ZLIB SQLite::SQLite3)
   endif()
 
   target_include_directories(${ADDON_ID} PRIVATE
