@@ -125,3 +125,7 @@ msgstr "Turkish channels only"
 msgctxt "#30503"
 msgid "Test EPG for this channel (enable EPG first)"
 msgstr "Test EPG for this channel (enable EPG first)"
+
+msgctxt "#30504"
+msgid "Refresh EPG now"
+msgstr ""
